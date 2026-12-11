@@ -63,3 +63,40 @@ def test_time_parsed_in_user_zone():
 def test_live_mode_requires_arguments(tmp_path):
     res = runner.invoke(app, ["analyze", "--out", str(tmp_path / "x.html")])
     assert res.exit_code != 0
+
+
+def test_live_mode_second_run_uses_cache_only(tmp_path, monkeypatch):
+    """Full `analyze --address` path against a fake /info server built from a fixture."""
+    import httpx
+
+    import mm_pnl.data as data_mod
+    from mm_pnl.api import HyperliquidClient
+
+    raw = json.loads((FIX / "flat_neutral.json").read_text())
+
+    def handler(request):
+        body = json.loads(request.content)
+        if body["type"] == "userFillsByTime":
+            rows = [f for f in raw["fills"] if body["startTime"] <= f["time"] <= body["endTime"]]
+        elif body["type"] == "userFunding":
+            rows = [f for f in raw["funding"]
+                    if body["startTime"] <= f["time"] <= body["endTime"]]
+        else:
+            r = body["req"]
+            rows = [c for c in raw["candles"].get(r["coin"], [])
+                    if r["interval"] == "1m" and r["startTime"] <= c["t"] <= r["endTime"]]
+        assert body["type"] != "exchange"
+        return httpx.Response(200, json=rows)
+
+    monkeypatch.setattr(data_mod, "HyperliquidClient",
+                        lambda: HyperliquidClient(transport=httpx.MockTransport(handler)))
+    args = ["analyze", "--address", "0x" + "12" * 20, "--start", "2026-11-02T00:00",
+            "--end", "2026-11-02T06:00", "--tz", "UTC", "--cache", str(tmp_path / "c.db"),
+            "--out", str(tmp_path / "r.html")]
+    first = runner.invoke(app, args)
+    assert first.exit_code == 0, first.output
+    assert "API requests: 0" not in first.output
+    second = runner.invoke(app, args)
+    assert second.exit_code == 0, second.output
+    assert "API requests: 0 (all from cache)" in second.output
+    assert "capturing the spread" in second.output
